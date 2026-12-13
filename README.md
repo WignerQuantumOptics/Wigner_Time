@@ -10,6 +10,10 @@ A regression test now freezes a real experiment — a complete atom-cavity run t
 
 The accompanying paper, submitted to SciPost Physics Codebases, is on arXiv as [arXiv:2609.06230](https://arxiv.org/abs/2609.06230).
 
+## In the media
+
+- **13 December 2026 — [The Primary](https://theprimary.com/science/2026-12-13/wigner-time-quantum-data-tables):** A feature on Wigner Time, exploring the ideas behind representing experimental sequences as data tables and separating the experimental description from hardware-specific execution.
+
 ## Installation
 
 **Not yet on PyPI.** Publication is planned once the accompanying paper has been
