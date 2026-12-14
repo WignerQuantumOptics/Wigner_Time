@@ -495,9 +495,9 @@ def test_health():
 # The widgets
 
 
-def _ui(machine):
+def _ui(machine, **kw):
     widgets = pytest.importorskip("ipywidgets")
-    ui, _ = console.create_UI(machine, _panel())
+    ui, _ = console.create_UI(machine, _panel(), **kw)
     sliders = [w for w in ui.children[0].children if isinstance(w, widgets.FloatSlider)]
     toggles = [w for box in ui.children[1:4] for w in box.children]
     return ui, dict(zip(["coil__MOT__A", "lockbox__MOT__MHz"], sliders)), toggles
@@ -548,12 +548,12 @@ def test_the_UI_catches_up_with_a_run_at_the_next_move():
 # each test plays its session inside one, with no time between two looks at the machine.
 
 
-def _automatic(monkeypatch):
+def _automatic(monkeypatch, **kw):
     """A machine and its UI, with the `Refresh` button and the `Automatic refresh` toggle."""
     monkeypatch.setattr(console, "REFRESH__PERIOD", 0)
     machine = _Machine()
     machine.start()
-    ui, sliders, toggles = _ui(machine)
+    ui, sliders, toggles = _ui(machine, **kw)
     button, automatic = ui.children[4].children
     machine.sweep()
     return machine, ui, sliders, toggles, button, automatic
@@ -728,6 +728,82 @@ def test_an_automatic_refresh_switched_off_and_on_again_is_one_task(monkeypatch)
         assert len(_tasks()) == 1 and automatic.value is True
 
     asyncio.run(session())
+
+
+# `automatic_refresh=True` (#237). The toggle is switched on by the notebook's report that it
+# is shown, which arrives where a click does. In the cell that makes the panel, the looks
+# would run where the cells do, beside the widgets' callbacks and not in turn with them.
+
+
+def _shown(widget, views=1):
+    """The notebook's report that `widget` has `views` views, handled as its message is."""
+    widget.set_state({"_view_count": views})
+
+
+def test_automatic_refresh_as_an_argument_starts_when_the_panel_is_shown(monkeypatch):
+    machine, ui, sliders, toggles, button, automatic = _automatic(
+        monkeypatch, automatic_refresh=True
+    )
+    assert automatic.value is False and not button.disabled, "not where it is made"
+    assert automatic._view_count == 0, "the notebook is asked to count its views"
+
+    async def session():
+        assert not _tasks()
+        _shown(automatic)
+        assert automatic.value is True and button.disabled
+        assert len(_tasks()) == 1
+        machine.sequence(**FINAL)
+        await _looks()
+        assert sliders["coil__MOT__A"].value == pytest.approx(-1.2, abs=0.01)
+        assert toggles[0].value is False, "the shutter as the final state left it"
+
+    asyncio.run(session())
+
+
+def test_a_panel_shown_again_does_not_switch_the_automatic_refresh_back_on(monkeypatch):
+    """A second output, or the page loaded again, must not undo a switch made by hand."""
+    _, _, _, _, button, automatic = _automatic(monkeypatch, automatic_refresh=True)
+
+    async def session():
+        _shown(automatic)
+        automatic.value = False
+        await _looks()
+        _shown(automatic, views=2)
+        assert automatic.value is False and not button.disabled
+        assert not _tasks()
+
+    asyncio.run(session())
+
+
+def test_without_the_argument_showing_the_panel_switches_nothing_on(monkeypatch):
+    _, _, _, _, button, automatic = _automatic(monkeypatch)
+    assert (
+        automatic._view_count is None
+    ), "no views counted, so the notebook reports none"
+    _shown(automatic)
+    assert automatic.value is False and not button.disabled
+
+
+def test_automatic_refresh_as_an_argument_is_refused_without_the_view_count(
+    monkeypatch,
+):
+    """
+    ipywidgets marks the counter as experimental. Without it the toggle would stay off and
+    nothing would say so, so the panel is refused, before anything is written.
+    """
+    widgets = pytest.importorskip("ipywidgets")
+    monkeypatch.setattr(
+        widgets.ToggleButton,
+        "class_trait_names",
+        classmethod(lambda cls, **metadata: ["value"]),
+    )
+    machine = _Machine()
+    machine.start()
+    with pytest.raises(RuntimeError, match="_view_count"):
+        console.create_UI(machine, _panel(), automatic_refresh=True)
+    assert machine.par == {}, "nothing configured"
+    machine.sweep()
+    assert machine.hardware == []
 
 
 def test_the_UI_returns_the_console_its_widgets_write_through(monkeypatch):

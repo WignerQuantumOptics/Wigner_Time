@@ -543,7 +543,7 @@ class UI(NamedTuple):
         display(self.widget)
 
 
-def create_UI(machine, table, continuous_update=True):
+def create_UI(machine, table, continuous_update=True, automatic_refresh=False):
     """
     Configures the console with the `panel` and returns its `UI`: the widgets, and the
     `Console` they write through. The widgets are a vertical slider per analogue variable, a
@@ -566,9 +566,10 @@ def create_UI(machine, table, continuous_update=True):
     nothing left to do. A look at the machine reads two parameters and the digits wanted, and
     writes nothing. It is made during a run too, as `adwin.core.wait` asks for the status. The
     marks show what is unknown: no message is written, since a scan would write one per shot.
-    It is off at first, because it talks to the machine without being asked. It switches
-    itself off, and says why, when the console has been configured again since, or when a
-    look fails.
+    It is off at first, because it talks to the machine without being asked, unless
+    `automatic_refresh=True` asks: the toggle is then switched on when the panel is first
+    shown. It switches itself off, and says why, when the console has been configured again
+    since, or when a look fails.
 
     The looks are a task of the event loop the toggle is switched in, where the widgets' own
     callbacks run, so they need a notebook. Where the notebook serves its widgets on a thread
@@ -576,10 +577,29 @@ def create_UI(machine, table, continuous_update=True):
     still running, and the looks then come from that thread while the cell makes its own
     calls to the machine, as a slider's moves do. Elsewhere they catch up when the cell is
     done.
+
+    `automatic_refresh=True` does not switch the toggle on in the cell that makes the panel,
+    because the looks would then run where the cells do, beside the widgets' callbacks and
+    not in turn with them. The notebook is asked to report that the toggle is shown, and the
+    report, which arrives as a click does, switches it on. This uses ipywidgets' count of a
+    widget's views, which ipywidgets marks as experimental: without it the argument is
+    refused, and where no report comes the toggle stays off, for a click to switch on.
     """
     if not importlib.util.find_spec("ipywidgets"):
         raise ImportError("The console's widgets require `ipywidgets` to be installed.")
     import ipywidgets as widgets
+
+    # Asked before anything is written to the apparatus. Without the counter the toggle
+    # would stay off, and nothing would say that what was asked for is not happening.
+    if (
+        automatic_refresh
+        and "_view_count" not in widgets.ToggleButton.class_trait_names()
+    ):
+        raise RuntimeError(
+            "`automatic_refresh=True` relies on ipywidgets' count of a widget's views"
+            " (`_view_count`), which this ipywidgets does not have. Leave the argument out,"
+            " and switch `Automatic refresh` on by hand."
+        )
 
     console = configure(machine, table)
     messages = widgets.Output()
@@ -661,6 +681,13 @@ def create_UI(machine, table, continuous_update=True):
             following["task"] = asyncio.get_running_loop().create_task(follow())
         button.disabled = change["new"]
 
+    def on_shown(change):
+        # The first report only: a panel shown again, in a second output or after the page
+        # is loaded again, must not undo a switch made by hand.
+        if change["new"]:
+            automatic.unobserve(on_shown, names="_view_count")
+            automatic.value = True
+
     def observe(control, name):
         def on_change(change):
             if quiet["on"]:
@@ -727,6 +754,11 @@ def create_UI(machine, table, continuous_update=True):
         tooltip="Show the state a run leaves as soon as the console holds it",
     )
     automatic.observe(on_automatic, names="value")
+    if automatic_refresh:
+        # From 0 the notebook counts the toggle's views, and reports each; at None, the
+        # default, it counts none.
+        automatic._view_count = 0
+        automatic.observe(on_shown, names="_view_count")
 
     return UI(
         widgets.VBox(
