@@ -1,3 +1,5 @@
+import asyncio
+
 import numpy as np
 import pytest
 
@@ -540,6 +542,192 @@ def test_the_UI_catches_up_with_a_run_at_the_next_move():
         sliders["lockbox__MOT__MHz"].style.handle_color is None
     ), "known again once set"
     assert machine.data[console.DATA__WANTED][2] == conversion.to_digits(10.0 * 0.05)
+
+
+# The automatic refresh (#237). It is a task of the running event loop, as in a notebook, so
+# each test plays its session inside one, with no time between two looks at the machine.
+
+
+def _automatic(monkeypatch):
+    """A machine and its UI, with the `Refresh` button and the `Automatic refresh` toggle."""
+    monkeypatch.setattr(console, "REFRESH__PERIOD", 0)
+    machine = _Machine()
+    machine.start()
+    ui, sliders, toggles = _ui(machine)
+    button, automatic = ui.children[4].children
+    machine.sweep()
+    return machine, ui, sliders, toggles, button, automatic
+
+
+def _by_name(machine, name, value):
+    """`set_value` by name, as from another notebook: through the panel's entries."""
+    panel = console.Console(machine, _panel(), machine.par[console.PAR__TOKEN])
+    console.set_value(panel, name, value)
+
+
+async def _looks(count=3):
+    """Lets the automatic refresh look at the machine `count` times."""
+    for _ in range(count):
+        await asyncio.sleep(0)
+
+
+def _tasks():
+    """The tasks of the running loop besides the test's own."""
+    return asyncio.all_tasks() - {asyncio.current_task()}
+
+
+def test_the_UI_follows_a_run_by_itself_while_automatic_refresh_is_on(monkeypatch):
+    machine, ui, sliders, toggles, button, automatic = _automatic(monkeypatch)
+    assert automatic.value is False, "off until asked: it talks to the machine"
+    assert not button.disabled
+
+    async def session():
+        automatic.value = True
+        assert button.disabled, "nothing left for it to do"
+        await _looks()
+        machine.sequence(**FINAL)
+        await _looks()
+
+        assert sliders["coil__MOT__A"].value == pytest.approx(-1.2, abs=0.01)
+        assert toggles[0].value is False, "the shutter as the final state left it"
+        assert sliders["lockbox__MOT__MHz"].style.handle_color == "orange", "unknown"
+        assert _messages(ui) == "", "a scan would write a line per shot"
+
+        automatic.value = False
+        assert not button.disabled
+        await _looks()
+        assert not _tasks(), "nothing looks at the machine any more"
+        machine.sequence(analogue__finish=[(4, 1, conversion.to_digits(4.0))])
+        await _looks()
+        assert sliders["coil__MOT__A"].value == pytest.approx(
+            -1.2, abs=0.01
+        ), "no longer followed"
+
+    asyncio.run(session())
+
+
+def test_the_automatic_refresh_shows_a_value_set_by_name(monkeypatch):
+    """What the button is also for, and it is disabled meanwhile."""
+    machine, ui, sliders, toggles, _, automatic = _automatic(monkeypatch)
+
+    async def session():
+        automatic.value = True
+        await _looks()
+        _by_name(machine, "coil__MOT__A", 2.0)
+        _by_name(machine, "shutter__MOT", 0)
+        _by_name(machine, "lockbox__MOT__MHz", 25.0)
+        await _looks()
+        assert sliders["coil__MOT__A"].value == pytest.approx(2.0, abs=0.01)
+        assert toggles[0].value is False
+        assert sliders["lockbox__MOT__MHz"].value == pytest.approx(25.0, abs=0.01)
+        assert sliders["lockbox__MOT__MHz"].style.handle_color is None, "known now"
+        assert _messages(ui) == "", "a gradual change would write a line per step"
+
+    asyncio.run(session())
+
+
+def test_the_automatic_refresh_leaves_a_widget_moved_by_hand_where_it_is(monkeypatch):
+    """
+    The digits read back give the nearest value the DAC holds, 10.0008 MHz here. Shown at
+    the next look, that would move a slider under the hand that is dragging it.
+    """
+    machine, ui, sliders, _, _, automatic = _automatic(monkeypatch)
+
+    async def session():
+        automatic.value = True
+        sliders["lockbox__MOT__MHz"].value = 10.0
+        await _looks()
+        assert sliders["lockbox__MOT__MHz"].value == 10.0
+        assert machine.data[console.DATA__WANTED][2] == conversion.to_digits(0.5)
+
+    asyncio.run(session())
+
+
+def test_the_automatic_refresh_only_reads(monkeypatch):
+    machine, ui, sliders, _, _, automatic = _automatic(monkeypatch)
+
+    async def session():
+        automatic.value = True
+        machine.sequence(**FINAL)
+        writes = []
+        monkeypatch.setattr(machine, "Set_Par", lambda *call: writes.append(call))
+        monkeypatch.setattr(machine, "SetData_Long", lambda *call: writes.append(call))
+        await _looks()
+        assert sliders["coil__MOT__A"].value == pytest.approx(-1.2, abs=0.01)
+        assert writes == []
+
+    asyncio.run(session())
+
+
+def test_the_automatic_refresh_notes_a_run_that_changed_nothing(monkeypatch):
+    """
+    In a scan every shot leaves the state the last one left. The next move would otherwise
+    catch up with the run first, and say so, as it does without the automatic refresh.
+    """
+    machine, ui, sliders, _, _, automatic = _automatic(monkeypatch)
+
+    async def session():
+        automatic.value = True
+        await _looks()
+        machine.sequence()  # a final state that names nothing: every entry keeps its value
+        await _looks()
+        sliders["coil__MOT__A"].value = 2.0
+        assert _messages(ui) == ""
+        assert machine.data[console.DATA__WANTED][1] == conversion.to_digits(4.0)
+
+    asyncio.run(session())
+
+
+def test_the_automatic_refresh_stops_when_the_console_is_configured_again(monkeypatch):
+    """Its entries are then another panel's, as for `set_value`, and nothing would end it."""
+    machine, ui, _, _, button, automatic = _automatic(monkeypatch)
+
+    async def session():
+        automatic.value = True
+        await _looks()
+        console.configure(machine, _panel())
+        await _looks()
+        assert automatic.value is False and not button.disabled
+        assert "configured again" in _messages(ui)
+        assert not _tasks()
+
+    asyncio.run(session())
+
+
+def test_an_automatic_refresh_that_fails_says_so_and_switches_off(monkeypatch):
+    """A task has nobody to raise to, and the toggle would go on saying that it follows."""
+    machine, ui, _, _, button, automatic = _automatic(monkeypatch)
+
+    def unplugged(number):
+        raise RuntimeError("no answer from the machine")
+
+    async def session():
+        automatic.value = True
+        await _looks()
+        monkeypatch.setattr(machine, "Get_Par", unplugged)
+        await _looks()
+        assert automatic.value is False and not button.disabled
+        said = _messages(ui)
+        assert "The automatic refresh has stopped" in said
+        assert "RuntimeError: no answer from the machine" in said, "with its traceback"
+        assert not _tasks()
+
+    asyncio.run(session())
+
+
+def test_an_automatic_refresh_switched_off_and_on_again_is_one_task(monkeypatch):
+    """Within a period the first task has not yet looked, and a second would double the reads."""
+    _, _, _, _, button, automatic = _automatic(monkeypatch)
+
+    async def session():
+        automatic.value = True
+        automatic.value = False
+        automatic.value = True
+        assert len(_tasks()) == 1 and button.disabled
+        await _looks()
+        assert len(_tasks()) == 1 and automatic.value is True
+
+    asyncio.run(session())
 
 
 def test_the_UI_returns_the_console_its_widgets_write_through(monkeypatch):

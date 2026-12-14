@@ -44,14 +44,21 @@ left that channel alone (#206). Nothing is written to either, and anything wante
 during the run is discarded. An entry the console had not yet written is unknown. `set_value` refuses while a sequence owns the outputs. A
 start by hand, with no run since, writes every entry again from what was wanted.
 
+The widgets of `create_UI` show the adopted state at the next move, with their `Refresh`
+button, or by themselves while `Automatic refresh` is on, which shows a value set by name
+too. The automatic one looks at the machine every `REFRESH__PERIOD`, during a run too, and
+only reads.
+
 **Before a run.** `adwin.core.upload` warns about each analogue channel set on the console that
 the run will jump from its value, whether in the initial state or at the first row that commands
 it (`jumps`). The MOT coils are the case in point: the lab adjusts them by hand between runs,
 and without the warning the run would move them from that value without comment.
 """
 
+import asyncio
 import importlib.util
 import random
+import traceback
 from typing import NamedTuple
 
 import numpy as np
@@ -83,6 +90,13 @@ PAR__TOKEN = 78
 
 DIGITS__REASSERT = -1
 DIGITS__UNKNOWN = -2
+
+REFRESH__PERIOD = 1.0
+"""
+Seconds between two looks at the machine while the widgets' automatic refresh is on. A look
+reads two parameters and the digits wanted for the panel's entries. During a run,
+`adwin.core.wait` asks for the process's status every `adwin.core.POLL__PERIOD`.
+"""
 
 
 class OutputsOwned(RuntimeError):
@@ -369,6 +383,17 @@ def readback(console):
     wanted = np.asarray(machine.GetData_Long(DATA__WANTED, 1, count))
     written = np.asarray(machine.GetData_Long(DATA__WRITTEN, 1, count))
 
+    return wt_frame.new(
+        {
+            "variable": list(table["variable"]),
+            "value": _values(table, wanted),
+            "pending": list((wanted >= 0) & (wanted != written)),
+        }
+    )
+
+
+def _values(table, wanted):
+    """The value of each row of the panel `table` whose digits are `wanted`, NaN where unknown."""
     values = []
     for row, digits in zip(table.itertuples(), wanted):
         if digits == DIGITS__UNKNOWN:
@@ -377,14 +402,7 @@ def readback(console):
             values.append(float(digits))
         else:
             values.append(from_digits(row, digits))
-
-    return wt_frame.new(
-        {
-            "variable": list(table["variable"]),
-            "value": values,
-            "pending": list((wanted >= 0) & (wanted != written)),
-        }
-    )
+    return values
 
 
 def final_state(machine, table):
@@ -529,9 +547,9 @@ def create_UI(machine, table, continuous_update=True):
     """
     Configures the console with the `panel` and returns its `UI`: the widgets, and the
     `Console` they write through. The widgets are a vertical slider per analogue variable, a
-    toggle per digital line, a button that shows what the program holds, and a line for
-    messages. Configuring writes every default to the apparatus; a variable without one is
-    marked as unknown and left as it is.
+    toggle per digital line, a button that shows what the program holds, a toggle that makes
+    them follow it by themselves, and a line for messages. Configuring writes every default
+    to the apparatus; a variable without one is marked as unknown and left as it is.
 
     A slider sends its value while it is dragged, since a write costs one driver call and
     repeated values coalesce in the program. `continuous_update=False` sends it on release.
@@ -541,6 +559,23 @@ def create_UI(machine, table, continuous_update=True):
     After a run the widgets are brought up to the adopted final state at the next move, or
     with the button. A variable the final state does not name keeps its value, since the run
     left it alone (#206). A variable whose value is unknown is marked until it is set.
+
+    While `Automatic refresh` is on (#237), the widgets show what the program holds without
+    being asked, within `REFRESH__PERIOD`: the state a run leaves, and a value set by name with
+    `set_value`, from this notebook or from elsewhere. The button is then disabled, having
+    nothing left to do. A look at the machine reads two parameters and the digits wanted, and
+    writes nothing. It is made during a run too, as `adwin.core.wait` asks for the status. The
+    marks show what is unknown: no message is written, since a scan would write one per shot.
+    It is off at first, because it talks to the machine without being asked. It switches
+    itself off, and says why, when the console has been configured again since, or when a
+    look fails.
+
+    The looks are a task of the event loop the toggle is switched in, where the widgets' own
+    callbacks run, so they need a notebook. Where the notebook serves its widgets on a thread
+    of their own, as JupyterLab does by default, the widgets follow a scan while its cell is
+    still running, and the looks then come from that thread while the cell makes its own
+    calls to the machine, as a slider's moves do. Elsewhere they catch up when the cell is
+    done.
     """
     if not importlib.util.find_spec("ipywidgets"):
         raise ImportError("The console's widgets require `ipywidgets` to be installed.")
@@ -550,7 +585,15 @@ def create_UI(machine, table, continuous_update=True):
     messages = widgets.Output()
     quiet = {"on": False}  # set while widgets are moved from here rather than by hand
     adopted = {"seen": machine.Get_Par(PAR__SEQUENCES__SEEN)}
+    following = {"task": None}
     controls = {}
+
+    def held():
+        """The digits the program holds as wanted, entry by entry."""
+        return [int(d) for d in machine.GetData_Long(DATA__WANTED, 1, len(table))]
+
+    # The digits the widgets show, which the automatic refresh compares with those held.
+    shown = {"digits": held()}
 
     def mark(control, unknown):
         if isinstance(control, widgets.ToggleButton):
@@ -558,13 +601,14 @@ def create_UI(machine, table, continuous_update=True):
         else:
             control.style.handle_color = "orange" if unknown else None
 
-    def refresh(_=None):
+    def show():
+        """Moves the widgets to what the program holds, and returns the unknown variables."""
         adopted["seen"] = machine.Get_Par(PAR__SEQUENCES__SEEN)
-        held = readback(console)
+        wanted = held()
         unknown = []
         quiet["on"] = True
         try:
-            for name, value in zip(held["variable"], held["value"]):
+            for name, value in zip(table["variable"], _values(table, wanted)):
                 control = controls[name]
                 if np.isnan(value):
                     unknown.append(name)
@@ -574,11 +618,48 @@ def create_UI(machine, table, continuous_update=True):
                 mark(control, np.isnan(value))
         finally:
             quiet["on"] = False
+        shown["digits"] = wanted
+        return unknown
+
+    def refresh(_=None):
         messages.append_stdout(
             "Showing what the console holds. Unknown after the last run: {}.\n".format(
-                ", ".join(unknown) or "nothing"
+                ", ".join(show()) or "nothing"
             )
         )
+
+    async def follow():
+        try:
+            while automatic.value:
+                if machine.Get_Par(PAR__TOKEN) != console.token:
+                    messages.append_stdout(
+                        "The console has been configured again since this panel was, so"
+                        " the automatic refresh has stopped.\n"
+                    )
+                    break
+                # A run that left every entry as it was is noted too, so that the next move
+                # does not catch up with it.
+                if (
+                    held() != shown["digits"]
+                    or machine.Get_Par(PAR__SEQUENCES__SEEN) != adopted["seen"]
+                ):
+                    show()
+                await asyncio.sleep(REFRESH__PERIOD)
+        except Exception:
+            # A task has nobody to raise to: its exception would surface when the task is
+            # collected, if at all. So the traceback goes where the user looks, at once.
+            messages.append_stderr(
+                "The automatic refresh has stopped:\n" + traceback.format_exc()
+            )
+        finally:
+            # However it ended, the toggle must not go on saying that the widgets follow.
+            automatic.value = False
+
+    def on_automatic(change):
+        # A task switched off and on again within its period is still there, and goes on.
+        if change["new"] and (following["task"] is None or following["task"].done()):
+            following["task"] = asyncio.get_running_loop().create_task(follow())
+        button.disabled = change["new"]
 
     def observe(control, name):
         def on_change(change):
@@ -596,6 +677,10 @@ def create_UI(machine, table, continuous_update=True):
                     quiet["on"] = False
                 messages.append_stdout("{}: {}\n".format(name, refused))
                 return
+            # The widget shows this value already. Without the note, the automatic refresh
+            # would move a slider under the hand to the nearest value its DAC holds.
+            index, digits = _digits(console.table, name, change["new"])
+            shown["digits"][index] = digits
             mark(control, False)
 
         control.observe(on_change, names="value")
@@ -636,13 +721,19 @@ def create_UI(machine, table, continuous_update=True):
 
     button = widgets.Button(description="Refresh")
     button.on_click(refresh)
+    automatic = widgets.ToggleButton(
+        value=False,
+        description="Automatic refresh",
+        tooltip="Show the state a run leaves as soon as the console holds it",
+    )
+    automatic.observe(on_automatic, names="value")
 
     return UI(
         widgets.VBox(
             [
                 widgets.HBox(sliders),
                 *[widgets.HBox(t) for t in toggles],
-                button,
+                widgets.HBox([button, automatic]),
                 messages,
             ]
         ),
